@@ -61,15 +61,33 @@ function showTab(name) {
 $('tabs').addEventListener('click', e => { const t = e.target.closest('button[data-tab]'); if (t) showTab(t.dataset.tab); });
 
 /* ---------- state ---------- */
+// The last screen is saved in this browser, so Streamline draws instantly on open and then quietly swaps in fresh data.
+const SNAP_KEY = 'sl.snapshot.v1';
+function saveSnapshot(b) {
+  try { const { jobs: _j, ...keep } = b; localStorage.setItem(SNAP_KEY, JSON.stringify({ ...keep, links: { ...b.links, refreshing: false }, health: { ...b.health, running: false } })); } catch { /* full or blocked: not needed */ }
+}
+function readSnapshot() {
+  try { const b = JSON.parse(localStorage.getItem(SNAP_KEY) || 'null'); return b && b.state && Array.isArray(b.state.projects) ? b : null; } catch { return null; }
+}
+function applyBoot(b) {
+  Object.assign(state, b.state);
+  state.plans = b.plans || {};
+  state.health = b.health || { results: {}, counts: {}, at: null };
+  state.links = b.links || { byId: {}, targets: {} };
+  state.editors = b.editors || [];
+}
+let settingsDirty = false; // typed-in Settings are never overwritten by a background refresh
+document.addEventListener('input', e => { if (e.target.closest && e.target.closest('#panel-settings')) settingsDirty = true; });
+function renderAll() {
+  renderAuth(); renderHealth(); renderProjects(); renderUploadRepos(); if (!settingsDirty) renderSettings(); renderClone(); renderSyncBtn();
+}
 async function loadState() {
-  const s = await api('GET', '/api/state');
-  Object.assign(state, s);
-  try { state.plans = (await api('GET', '/api/play')).plans; } catch { state.plans = {}; }
-  try { state.health = await api('GET', '/api/health'); } catch { state.health = { results: {}, counts: {}, at: null }; }
-  try { state.links = await api('GET', '/api/links'); } catch { state.links = { byId: {}, targets: {} }; }
+  const b = await api('GET', '/api/boot');
+  applyBoot(b);
+  saveSnapshot(b);
   if (state.links.refreshing) waitForLinks();
-  if (!state.editors) { state.editors = []; api('GET', '/api/editors').then(r => { state.editors = r.editors || []; renderProjects(); }).catch(() => {}); }
-  renderAuth(); renderHealth(); renderProjects(); renderUploadRepos(); renderSettings(); renderClone(); renderSyncBtn();
+  renderAll();
+  return b;
 }
 
 function renderAuth() {
@@ -695,6 +713,7 @@ $('sSave').addEventListener('click', async () => {
       syncOwner: $('sOwner').value, syncExcluded: $('sSkip').value.split('\n').map(x => x.trim()).filter(Boolean), syncParallel: Number($('sPar').value) || 8, projectsRoot: $('sRoot').value, maxFileMB: Number($('sMax').value),
       customExclusions: $('sCustom').value.split('\n'), disabledDefaults: disabled
     });
+    settingsDirty = false;
     await loadState();
     notice($('sNotice'), 'Settings saved.', 'ok');
     schedulePreview();
@@ -786,6 +805,15 @@ function connectEvents() {
     if (j.open) renderJobs();
   });
   es.addEventListener('links', async () => { try { state.links = await api('GET', '/api/links'); renderProjects(); } catch { /* keep old */ } });
+  es.addEventListener('auth', e => { try { state.auth = JSON.parse(e.data); renderAuth(); } catch { /* ignore */ } });
+  es.addEventListener('modified', async () => {
+    try {
+      const { modified } = await api('GET', '/api/modified');
+      for (const p of state.projects) if (modified[p.id] !== undefined) p.modified = modified[p.id];
+      renderProjects();
+    } catch { /* keep old */ }
+  });
+  es.addEventListener('editors', async () => { try { state.editors = (await api('GET', '/api/editors')).editors || []; renderProjects(); } catch { /* keep old */ } });
   es.addEventListener('cleared', () => { for (const [id, j] of jobs) if (j.meta.status !== 'running') jobs.delete(id); renderJobs(); });
   es.onerror = () => { /* the browser reconnects automatically */ };
 }
@@ -793,10 +821,11 @@ function connectEvents() {
 /* ---------- start ---------- */
 (async function init() {
   try { showTab(localStorage.getItem('sl.tab') || 'projects'); } catch { showTab('projects'); }
+  const snap = readSnapshot();
+  if (snap) { try { applyBoot(snap); renderAll(); } catch { /* fresh data follows */ } }
   try {
-    await loadState();
-    const { jobs: list } = await api('GET', '/api/jobs');
-    for (const m of list) jobs.set(m.id, { meta: m, lines: [], open: m.status === 'running', loaded: false });
+    const b = await loadState();
+    for (const m of b.jobs || []) jobs.set(m.id, { meta: m, lines: [], open: m.status === 'running', loaded: false });
     for (const j of jobs.values()) if (j.open) loadLines(j);
     renderJobs(); renderSyncBtn();
     connectEvents();

@@ -18,7 +18,7 @@ const launch = require('./lib/launch');
 const custom = require('./lib/custom');
 const health = require('./lib/health');
 const editors = require('./lib/editors');
-const { newestChange } = require('./lib/modified');
+const modified = require('./lib/modified');
 const { buildPrompt } = require('./lib/prompt');
 const { openUrl, openFolderWindow } = require('./lib/open');
 const { DEFAULTS } = require('./lib/exclusions');
@@ -116,6 +116,45 @@ function validSettings(b) {
   return out;
 }
 
+// git's version never changes while Streamline runs, so it is asked once.
+let gitInfo = null;
+async function gitStatus() {
+  if (gitInfo) return gitInfo;
+  const g = await run(gitExe(), ['--version']);
+  const info = { found: g.code === 0, version: g.out };
+  if (info.found) gitInfo = info;
+  return info;
+}
+
+// Answers from what is already known (saved sign-in, saved file times), so it is instant; slow checks run behind it.
+async function buildState() {
+  const settings = store.getSettings();
+  const [a, g] = await Promise.all([auth.status(false), gitStatus()]);
+  return {
+    version: pkg.version,
+    platform: process.platform,
+    settings,
+    defaults: DEFAULTS.map(({ id, glob, why, locked }) => ({ id, glob, why, locked: !!locked })),
+    projects: store.getProjects().map(p => { const exists = fs.existsSync(p.localPath); return { ...p, exists, modified: exists ? modified.newestChange(p.localPath) : 0 }; }),
+    auth: a,
+    git: g,
+    syncConfig: (() => { const c = sync.loadConfig(); return { owner: c.owner, excluded: c.excludedList, parallel: c.parallel }; })(),
+    lastSync: store.read('sync-last.json', null),
+    syncRunning: !!jobs.runningOfType('sync')
+  };
+}
+
+function playPlans() {
+  const plans = {}, running = {}, raw = {};
+  for (const p of store.getProjects()) {
+    raw[p.id] = launch.detect(p);
+    plans[p.id] = launch.summary(raw[p.id]);
+    const j = launch.runningJob(p.id);
+    if (j) running[p.id] = j.id;
+  }
+  return { plans, running, raw };
+}
+
 const routes = {
   'GET /api/links': async ({ url }) => links.status(url && url.searchParams && url.searchParams.get('refresh') === '1'),
   'POST /api/share/show': async ({ body }) => {
@@ -124,21 +163,24 @@ const routes = {
     return { ok: true };
   },
   'GET /api/ping': async () => ({ app: 'streamline', version: pkg.version }),
-  'GET /api/state': async () => {
-    const settings = store.getSettings();
-    const [a, g] = await Promise.all([auth.status(false), run(gitExe(), ['--version'])]);
+  'GET /api/state': async () => buildState(),
+  // Everything the page needs to draw, in one request (instead of state, play, health, links and editors one after another).
+  'GET /api/boot': async () => {
+    const [st, eds] = await Promise.all([buildState(), editors.listAsync()]);
+    const plans = playPlans();
     return {
-      version: pkg.version,
-      platform: process.platform,
-      settings,
-      defaults: DEFAULTS.map(({ id, glob, why, locked }) => ({ id, glob, why, locked: !!locked })),
-      projects: store.getProjects().map(p => { const exists = fs.existsSync(p.localPath); return { ...p, exists, modified: exists ? newestChange(p.localPath) : 0 }; }),
-      auth: a,
-      git: { found: g.code === 0, version: g.out },
-      syncConfig: (() => { const c = sync.loadConfig(); return { owner: c.owner, excluded: c.excludedList, parallel: c.parallel }; })(),
-      lastSync: store.read('sync-last.json', null),
-      syncRunning: !!jobs.runningOfType('sync')
+      state: st,
+      plans: plans.plans, running: plans.running,
+      health: health.status(plans.raw),
+      links: links.status(false),
+      editors: eds.map(({ id, label }) => ({ id, label })),
+      jobs: jobs.list()
     };
+  },
+  'GET /api/modified': async () => {
+    const out = {};
+    for (const p of store.getProjects()) out[p.id] = modified.newestChange(p.localPath);
+    return { modified: out };
   },
   'GET /api/auth': async () => auth.status(true),
   'POST /api/auth/login': async () => ({ jobId: auth.startLogin() }),
@@ -175,18 +217,9 @@ const routes = {
     return { jobId: upload.startUpload({ project, items: body.items, subfolder: body.subfolder, message: body.message }) };
   },
 
-  'GET /api/play': async () => {
-    const plans = {};
-    const running = {};
-    for (const p of store.getProjects()) {
-      plans[p.id] = launch.summary(launch.detect(p));
-      const j = launch.runningJob(p.id);
-      if (j) running[p.id] = j.id;
-    }
-    return { plans, running };
-  },
+  'GET /api/play': async () => { const { plans, running } = playPlans(); return { plans, running }; },
 
-  'GET /api/editors': async () => ({ editors: editors.list(true).map(({ id, label }) => ({ id, label })) }),
+  'GET /api/editors': async () => ({ editors: (await editors.listAsync()).map(({ id, label }) => ({ id, label })) }),
   'GET /api/health': async () => health.status(),
   'POST /api/health/ignore': async ({ body }) => { findProject(String(body.id)); return health.setIgnored(String(body.id), !!body.ignored); },
   'POST /api/health/run': async ({ body }) => ({ jobId: health.startCheck(Array.isArray(body.projectIds) ? body.projectIds.map(String) : null) }),
@@ -339,9 +372,14 @@ function handleEvents(req, res) {
   const onLine = l => res.write(`event: line\ndata: ${JSON.stringify(l)}\n\n`);
   const onCleared = () => res.write('event: cleared\ndata: {}\n\n');
   const onLinks = d => res.write(`event: links\ndata: ${JSON.stringify(d)}\n\n`);
+  // Background checks that finished after the page was drawn: sign-in, file times, installed editors.
+  const onAuth = d => res.write(`event: auth\ndata: ${JSON.stringify(d)}\n\n`);
+  const onModified = () => res.write('event: modified\ndata: {}\n\n');
+  const onEditors = () => res.write('event: editors\ndata: {}\n\n');
   jobs.bus.on('job', onJob); jobs.bus.on('line', onLine); jobs.bus.on('cleared', onCleared); jobs.bus.on('links', onLinks);
+  jobs.bus.on('auth', onAuth); jobs.bus.on('modified', onModified); jobs.bus.on('editors', onEditors);
   const ping = setInterval(() => res.write(': ping\n\n'), 25000);
-  req.on('close', () => { streams.delete(res); clearInterval(ping); jobs.bus.off('job', onJob); jobs.bus.off('line', onLine); jobs.bus.off('cleared', onCleared); jobs.bus.off('links', onLinks); });
+  req.on('close', () => { streams.delete(res); clearInterval(ping); jobs.bus.off('job', onJob); jobs.bus.off('line', onLine); jobs.bus.off('cleared', onCleared); jobs.bus.off('links', onLinks); jobs.bus.off('auth', onAuth); jobs.bus.off('modified', onModified); jobs.bus.off('editors', onEditors); });
 }
 
 function serveStatic(req, res, url) {
@@ -409,6 +447,8 @@ server.on('error', async e => {
 
 server.listen(PORT, HOST, () => {
   if (process.argv.includes('--autoquit')) watchForClose();
+  // Warm up the slow checks right away (in the background) so they are done or nearly done when the page asks.
+  setImmediate(() => { auth.status(false).catch(() => {}); modified.refresh().catch(() => {}); editors.listAsync().catch(() => {}); });
   console.log(`Streamline ${pkg.version} running at http://127.0.0.1:${PORT}/  (git: ${gitExe()}, gh: ${ghExe()})`);
   if (process.argv.includes('--open')) openBrowser(PORT);
 });
